@@ -206,7 +206,25 @@
   /* ---------------- データ ---------------- */
   function defaultData() {
     const t = todayNum();
-    return { v: 1, start: diso(t - 7), days: 90, groups: [], lanes: [1, 2, 3].map(i => ({ id: uid(), name: '列' + i, group: null })), bars: [], marks: [] };
+    return reconcileOrder({ v: 1, start: diso(t - 7), days: 90, groups: [], lanes: [1, 2, 3].map(i => ({ id: uid(), name: '列' + i, group: null })), bars: [], marks: [] });
+  }
+  // 全体の並び順 order は、グループに入っていない列（"l:<id>"）とグループ（"g:<id>"）を上から並べたもの。
+  // グループの中の列の順は lanes 配列の順。食い違いを直し、足りないものは末尾に足す
+  // （order を持たない古いデータは「グループなしの列 → グループ」の順になる）
+  function reconcileOrder(d) {
+    const lanes = new Map(d.lanes.map(l => [l.id, l])), gids = new Set(d.groups.map(g => g.id));
+    const seen = new Set(), out = [];
+    const add = k => { if (!seen.has(k)) { seen.add(k); out.push(k); } };
+    for (const k of Array.isArray(d.order) ? d.order : []) {
+      if (typeof k !== 'string') continue;
+      const id = k.slice(2);
+      if (k.startsWith('g:') && gids.has(id)) add(k);
+      else if (k.startsWith('l:') && lanes.has(id) && !lanes.get(id).group) add(k);
+    }
+    d.lanes.forEach(l => { if (!l.group) add('l:' + l.id); });
+    d.groups.forEach(g => add('g:' + g.id));
+    d.order = out;
+    return d;
   }
   function normalize(v) {
     if (!v || typeof v !== 'object' || !Array.isArray(v.lanes)) return null;
@@ -221,7 +239,7 @@
         const type = m.type === 'memo' ? 'memo' : 'pin';
         return { id: String(m.id || uid()), lane: m.lane, d: m.d, type, text: String(m.text == null ? '' : m.text), color: safeColor(m.color, type === 'memo' ? COLORS[2] : COLORS[3]) };
       });
-    return { v: 1, start: ISO.test(v.start) ? v.start : diso(todayNum() - 7), days: clamp(Math.round(+v.days) || 90, 7, 730), groups, lanes, bars, marks };
+    return reconcileOrder({ v: 1, start: ISO.test(v.start) ? v.start : diso(todayNum() - 7), days: clamp(Math.round(+v.days) || 90, 7, 730), groups, lanes, bars, marks, order: v.order });
   }
 
   // 保存済みの内容との差分を履歴コメント用の文にする
@@ -237,11 +255,14 @@
       const s = [fmt(add, '追加'), fmt(mod, '変更'), fmt(del, '削除')].filter(Boolean);
       if (s.length) parts.push(`${label} ${s.join(' ')}`);
     };
-    const order = (A, B) => A.map(x => x.id).filter(id => B.some(y => y.id === id)).join();
+    // 追加・削除を除いた並び順が変わったか（全体の順とグループ内の列の順）
+    const seq = (d, other) => {
+      const keep = new Set([...(other.order || []), ...(other.lanes || []).map(l => 'L:' + l.id)]);
+      return [...(d.order || []), ...(d.lanes || []).filter(l => l.group).map(l => 'L:' + l.id)].filter(k => keep.has(k)).join();
+    };
     cmp(b.groups || [], cur.groups, 'グループ', x => x.name);
-    if (order(b.groups || [], cur.groups) !== order(cur.groups, b.groups || [])) parts.push('グループの並び替え');
     cmp(b.lanes || [], cur.lanes, '列', x => x.name);
-    if (order(b.lanes || [], cur.lanes) !== order(cur.lanes, b.lanes || [])) parts.push('列の並び替え');
+    if (seq(b, cur) !== seq(cur, b)) parts.push('並び順');
     cmp(b.bars || [], cur.bars, 'バー', x => x.text);
     cmp(b.marks || [], cur.marks, 'ピン・メモ', x => x.text);
     if (b.start !== cur.start || b.days !== cur.days) parts.push('表示期間');
@@ -627,15 +648,58 @@ button:focus-visible{outline:2px solid var(--acc);outline-offset:1px}
       return [lo, hi];
     }
 
-    /* 表示順：グループなしの列 → 各グループ（見出し＋中の列） */
+    /* 表示順：order の順に、グループなしの列と、グループ（見出し＋中の列）を並べる */
     order() {
-      const d = this.data, out = [];
-      d.lanes.filter(l => !l.group).forEach(l => out.push({ kind: 'lane', l, g: null }));
-      d.groups.forEach(g => {
+      const d = reconcileOrder(this.data), out = [];
+      const lanes = new Map(d.lanes.map(l => [l.id, l])), groups = new Map(d.groups.map(g => [g.id, g]));
+      for (const k of d.order) {
+        const id = k.slice(2);
+        if (k.startsWith('l:')) { out.push({ kind: 'lane', l: lanes.get(id), g: null }); continue; }
+        const g = groups.get(id);
         out.push({ kind: 'group', g });
-        d.lanes.filter(l => l.group === g.id).forEach(l => out.push({ kind: 'lane', l, g }));
-      });
+        d.lanes.filter(l => l.group === id).forEach(l => out.push({ kind: 'lane', l, g }));
+      }
       return out;
+    }
+    /* 列を見えている並びのとおりに1段動かす。グループの端ではグループの外へ出て、
+       開いているグループの隣ではその中へ入る（閉じているグループは飛び越える） */
+    moveLane(id, dir) {
+      const d = reconcileOrder(this.data), ls = d.lanes, o = d.order, cur = ls.find(l => l.id === id);
+      if (!cur) return;
+      if (cur.group) {
+        const same = ls.filter(l => l.group === cur.group), nb = same[same.indexOf(cur) + dir];
+        this.snapshot();
+        if (nb) { const i = ls.indexOf(cur), j = ls.indexOf(nb); [ls[i], ls[j]] = [ls[j], ls[i]]; }
+        else {
+          const gi = o.indexOf('g:' + cur.group);
+          cur.group = null;
+          o.splice(dir < 0 ? gi : gi + 1, 0, 'l:' + cur.id);
+        }
+      } else {
+        const i = o.indexOf('l:' + cur.id), j = i + dir;
+        if (i < 0 || j < 0 || j >= o.length) return;
+        this.snapshot();
+        const nk = o[j], gid = nk.slice(2);
+        if (nk.startsWith('g:') && !this.isCollapsed(gid)) {
+          o.splice(i, 1);
+          ls.splice(ls.indexOf(cur), 1);
+          const inner = ls.filter(l => l.group === gid);
+          cur.group = gid;
+          if (dir > 0) ls.splice(inner.length ? ls.indexOf(inner[0]) : ls.length, 0, cur);           // 上から入ると先頭
+          else ls.splice(inner.length ? ls.indexOf(inner[inner.length - 1]) + 1 : ls.length, 0, cur); // 下から入ると末尾
+        } else {
+          [o[i], o[j]] = [o[j], o[i]];
+        }
+      }
+      this.changed();
+    }
+    /* グループを中の列ごと1段動かす（グループなしの列や他のグループと入れ替わる） */
+    moveGroup(id, dir) {
+      const o = reconcileOrder(this.data).order, i = o.indexOf('g:' + id), j = i + dir;
+      if (i < 0 || j < 0 || j >= o.length) return;
+      this.snapshot();
+      [o[i], o[j]] = [o[j], o[i]];
+      this.changed();
     }
     isCollapsed(gid) { return !!this.pref.collapsed[gid]; }
 
@@ -1137,15 +1201,11 @@ button:focus-visible{outline:2px solid var(--acc);outline-offset:1px}
         ${gsel}
         <div class="row"><button type="button" data-act="prev">↑ 上へ</button><button type="button" data-act="next">↓ 下へ</button></div>
         <div class="row"><button type="button" data-act="del" class="danger">列を削除</button><span class="sp"></span><button type="button" data-act="ok" class="pri">OK</button></div>`;
-      // 同じグループ（またはグループなし）の中で前後を入れ替える
       const move = dir => {
-        const ls = this.data.lanes, cur = ls.find(l => l.id === id); if (!cur) return;
-        const same = ls.filter(l => l.group === cur.group), k = same.indexOf(cur), nb = same[k + dir];
-        if (!nb) return;
-        this.snapshot();
-        const i = ls.indexOf(cur), j = ls.indexOf(nb);
-        [ls[i], ls[j]] = [ls[j], ls[i]];
-        this.changed();
+        this.moveLane(id, dir);
+        // 上下でグループを出入りしたら、選択欄の表示も合わせる
+        const cur = this.data.lanes.find(l => l.id === id), gEl = this.pop.querySelector('[data-f=group]');
+        if (cur && gEl) gEl.value = cur.group || '';
       };
       this.openPop(html, { x: r.left, y: r.top + Math.min(r.height, 40) - 8 }, () => {
         const cur = this.data.lanes.find(l => l.id === id); if (!cur) return true;
@@ -1155,12 +1215,13 @@ button:focus-visible{outline:2px solid var(--acc);outline-offset:1px}
         if (name === cur.name && group === cur.group) return true;
         this.snapshot();
         if (group !== cur.group) {
-          // 移動先グループの末尾に並べる
-          const ls = this.data.lanes;
+          // 移動先グループの末尾に並べる。グループから外したときは元のグループのすぐ下に置く
+          const ls = this.data.lanes, o = this.data.order, old = cur.group;
           ls.splice(ls.indexOf(cur), 1);
           cur.group = group;
           ls.push(cur);
-          if (group) delete this.pref.collapsed[group];
+          if (!group && old && o.includes('g:' + old)) o.splice(o.indexOf('g:' + old) + 1, 0, 'l:' + cur.id);
+          if (group) { delete this.pref.collapsed[group]; this.savePref(); }
         }
         cur.name = name;
         this.changed();
@@ -1194,13 +1255,7 @@ button:focus-visible{outline:2px solid var(--acc);outline-offset:1px}
         <div class="row"><button type="button" data-act="prev">↑ 上へ</button><button type="button" data-act="next">↓ 下へ</button><span class="sp"></span><button type="button" data-act="addlane">＋列を追加</button></div>
         <div class="row"><button type="button" data-act="del" class="danger">グループを解除</button><span class="sp"></span><button type="button" data-act="ok" class="pri">OK</button></div>
         <div class="note">解除すると、中の列はグループなしに戻ります（列やバーは消えません）</div>`;
-      const move = dir => {
-        const gs = this.data.groups, i = gs.findIndex(x => x.id === id), j = i + dir;
-        if (i < 0 || j < 0 || j >= gs.length) return;
-        this.snapshot();
-        [gs[i], gs[j]] = [gs[j], gs[i]];
-        this.changed();
-      };
+      const move = dir => this.moveGroup(id, dir);
       this.openPop(html, { x: r.left, y: r.bottom - 8 }, () => {
         const cur = this.data.groups.find(x => x.id === id); if (!cur) return true;
         const name = this.pv('name');
@@ -1222,9 +1277,10 @@ button:focus-visible{outline:2px solid var(--acc);outline-offset:1px}
         },
         del: () => {
           this.snapshot();
-          // 中の列はグループなしの末尾へ
-          const ls = this.data.lanes, inner = ls.filter(l => l.group === id);
-          this.data.lanes = ls.filter(l => l.group !== id).concat(inner.map(l => Object.assign(l, { group: null })));
+          // 中の列は、グループがあった位置にそのまま並べる
+          const o = reconcileOrder(this.data).order, inner = this.data.lanes.filter(l => l.group === id);
+          o.splice(o.indexOf('g:' + id), 1, ...inner.map(l => 'l:' + l.id));
+          inner.forEach(l => { l.group = null; });
           this.data.groups = this.data.groups.filter(x => x.id !== id);
           delete this.pref.collapsed[id]; this.savePref();
           this.closePop(false); this.changed();
