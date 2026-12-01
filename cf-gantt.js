@@ -21,13 +21,16 @@
 
   const DAY = 86400000;
   const WD = ['日', '月', '火', '水', '木', '金', '土'];
-  const COLORS = ['#4C7BF3', '#2BA36B', '#E08A1E', '#D9534F', '#8E5BD6', '#1A9BB0', '#C2477F', '#6B7280'];
+  const COLORS = ['#4c7bf3', '#2ba36b', '#e08a1e', '#d9534f', '#8e5bd6', '#1a9bb0', '#c2477f', '#6b7280'];
+  // カラーマップに色を足すときの候補（既にある色と重ならないものから順に使う）
+  const EXTRA_COLORS = ['#0f766e', '#b45309', '#7c3aed', '#be123c', '#15803d', '#1d4ed8', '#a16207', '#475569', '#db2777', '#0891b2'];
+  const PALETTE_MAX = 32;
   const ZOOM = [14, 18, 22, 28, 36, 46, 60];
   const ISO = /^\d{4}-\d{2}-\d{2}$/;
   const FONT = '-apple-system,BlinkMacSystemFont,"Segoe UI","Hiragino Sans","Noto Sans JP","Yu Gothic UI",Meiryo,sans-serif';
 
   // レイアウト寸法
-  const TOP = 40, LEFT = 170, ROW = 18, BAR_H = 26, BAR_PAD = 4, MARK_MAXW = 320, GROUP_H = 30;
+  const TOP = 40, LEFT = 170, ROW = 18, BAR_H = 26, BAR_PAD = 4, BAR_GAP = 3, MARK_MAXW = 320, GROUP_H = 30;
   // 同時編集の間隔（ミリ秒）
   const TIMING = {
     confluence: { poll: 15000, beat: 20000, stale: 60000 },
@@ -42,7 +45,7 @@
   const uid = () => Math.random().toString(36).slice(2, 10);
   const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
   const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-  const safeColor = (c, def) => (/^#[0-9a-f]{6}$/i.test(c || '') ? c : def);
+  const safeColor = (c, def) => (/^#[0-9a-f]{6}$/i.test(c || '') ? String(c).toLowerCase() : def);
   const oneLine = s => String(s || '').trim().replace(/\s*\n\s*/g, ' ／ ');
   const list = s => String(s || '').split(',').map(x => x.trim().toLowerCase()).filter(Boolean);
   const short = (s, n) => { s = oneLine(s) || '（無題）'; return s.length > n ? s.slice(0, n) + '…' : s; };
@@ -206,7 +209,19 @@
   /* ---------------- データ ---------------- */
   function defaultData() {
     const t = todayNum();
-    return reconcileOrder({ v: 1, start: diso(t - 7), days: 90, groups: [], lanes: [1, 2, 3].map(i => ({ id: uid(), name: '列' + i, group: null })), bars: [], marks: [] });
+    return reconcileOrder({ v: 1, start: diso(t - 7), days: 90, palette: defaultPalette(), groups: [], lanes: [1, 2, 3].map(i => ({ id: uid(), name: '列' + i, group: null })), bars: [], marks: [] });
+  }
+  function defaultPalette() { return COLORS.map(c => ({ color: c, label: '' })); }
+  // カラーマップ：色（#rrggbb）と名前。名前を付けた色は凡例に出る
+  function normalizePalette(src) {
+    const out = [], seen = new Set();
+    (Array.isArray(src) ? src : defaultPalette()).forEach(p => {
+      const c = safeColor(p && p.color, null);
+      if (!c || seen.has(c) || out.length >= PALETTE_MAX) return;
+      seen.add(c);
+      out.push({ color: c, label: String(p.label == null ? '' : p.label).slice(0, 40) });
+    });
+    return out.length ? out : defaultPalette();
   }
   // 全体の並び順 order は、グループに入っていない列（"l:<id>"）とグループ（"g:<id>"）を上から並べたもの。
   // グループの中の列の順は lanes 配列の順。食い違いを直し、足りないものは末尾に足す
@@ -239,7 +254,7 @@
         const type = m.type === 'memo' ? 'memo' : 'pin';
         return { id: String(m.id || uid()), lane: m.lane, d: m.d, type, text: String(m.text == null ? '' : m.text), color: safeColor(m.color, type === 'memo' ? COLORS[2] : COLORS[3]) };
       });
-    return reconcileOrder({ v: 1, start: ISO.test(v.start) ? v.start : diso(todayNum() - 7), days: clamp(Math.round(+v.days) || 90, 7, 730), groups, lanes, bars, marks, order: v.order });
+    return reconcileOrder({ v: 1, start: ISO.test(v.start) ? v.start : diso(todayNum() - 7), days: clamp(Math.round(+v.days) || 90, 7, 730), palette: normalizePalette(v.palette), groups, lanes, bars, marks, order: v.order });
   }
 
   // 保存済みの内容との差分を履歴コメント用の文にする
@@ -265,6 +280,7 @@
     if (seq(b, cur) !== seq(cur, b)) parts.push('並び順');
     cmp(b.bars || [], cur.bars, 'バー', x => x.text);
     cmp(b.marks || [], cur.marks, 'ピン・メモ', x => x.text);
+    if (JSON.stringify(b.palette || []) !== JSON.stringify(cur.palette || [])) parts.push('カラーマップ');
     if (b.start !== cur.start || b.days !== cur.days) parts.push('表示期間');
     return (parts.join(' / ') || '内容の更新').slice(0, 220);
   }
@@ -369,9 +385,21 @@ button:focus-visible{outline:2px solid var(--acc);outline-offset:1px}
 .row{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
 .row input[type=date]{flex:1;min-width:0}
 .sp{flex:1}
-.sw{display:flex;gap:6px}
+.sw{display:flex;gap:6px;flex-wrap:wrap}
 .sw button{width:20px;height:20px;padding:0;border-radius:50%;border:2px solid #fff;box-shadow:0 0 0 1px var(--bd)}
 .sw button.on{box-shadow:0 0 0 2px #1f2430}
+.sw .addc{background:#fff;border:1px dashed #9aa3b5;box-shadow:none;color:#4b5262;font-size:14px;line-height:1;display:inline-flex;align-items:center;justify-content:center}
+.sw .addc:hover{border-color:var(--acc);color:var(--acc)}
+.cpick{position:absolute;width:1px;height:1px;opacity:0;pointer-events:none;border:0;padding:0}
+.lg{display:flex;flex-wrap:wrap;gap:4px 14px;align-items:center;padding:6px 10px;border-bottom:1px solid var(--bd);font-size:11px;color:#3b4252}
+.lg span{display:inline-flex;align-items:center;gap:5px}
+.lg i{width:14px;height:10px;border-radius:3px;background:var(--c)}
+.pl{display:flex;flex-direction:column;gap:5px;max-height:280px;overflow:auto;padding:1px}
+.pr{display:flex;gap:6px;align-items:center}
+.pr input[type=color]{flex:none;width:30px;height:26px;padding:1px;border:1px solid var(--bd);border-radius:5px;background:#fff;cursor:pointer}
+.pop .pr input[data-pl]{flex:1;min-width:0;width:auto}
+.pr button{flex:none;width:26px;padding:0}
+.pr .cnt{flex:none;font-size:10px;color:var(--sub);width:30px;text-align:right;font-variant-numeric:tabular-nums}
 .seg{display:flex}.seg button{flex:1;border-radius:0}
 .seg button:first-child{border-radius:5px 0 0 5px}.seg button:last-child{border-radius:0 5px 5px 0;margin-left:-1px}
 .seg button.on{background:#eaf0fd;border-color:var(--acc);color:var(--acc);position:relative}
@@ -392,7 +420,7 @@ button:focus-visible{outline:2px solid var(--acc);outline-offset:1px}
       <button data-a="collapseall" hidden></button>
     </span>
     <span class="grp ed">
-      <button data-a="addlane">＋列</button><button data-a="addgroup">＋グループ</button>
+      <button data-a="addlane">＋列</button><button data-a="addgroup">＋グループ</button><button data-a="palette" title="バーの色と名前（凡例）を編集">カラー</button>
       <button data-a="undo" title="元に戻す (Ctrl+Z)">↶</button><button data-a="redo" title="やり直し (Ctrl+Shift+Z)">↷</button>
     </span>
     <span class="st" role="status"></span>
@@ -406,6 +434,7 @@ button:focus-visible{outline:2px solid var(--acc);outline-offset:1px}
     </span>
   </div>
   <div class="banner" hidden></div>
+  <div class="lg" hidden></div>
   <div class="gw">
     <div class="corner"></div>
     <div class="top"><div class="ti"></div></div>
@@ -415,7 +444,13 @@ button:focus-visible{outline:2px solid var(--acc);outline-offset:1px}
   <div class="pop" hidden></div>
 </div>`;
 
-  const swatches = cur => `<div class="sw">${COLORS.map(c => `<button type="button" data-c="${c}" class="${c === cur ? 'on' : ''}" style="background:${c}" aria-label="色 ${c}"></button>`).join('')}</div>`;
+  // 色見本：カラーマップの色（＋今の色がマップにない場合はそれも）と、色を足す「＋」
+  function swatchesHTML(palette, cur) {
+    const list = palette.slice();
+    if (cur && !list.some(p => p.color === cur)) list.push({ color: cur, label: '' });
+    return `<div class="sw">${list.map(p => `<button type="button" data-c="${p.color}" class="${p.color === cur ? 'on' : ''}" style="background:${p.color}" title="${esc(p.label || p.color)}" aria-label="色 ${esc(p.label || p.color)}"></button>`).join('')}` +
+      `<button type="button" class="addc" data-addc title="カラーマップに色を追加" aria-label="色を追加">＋</button><input type="color" class="cpick" data-cpick tabindex="-1" aria-hidden="true"></div>`;
+  }
 
   function tabId() {
     try {
@@ -634,19 +669,6 @@ button:focus-visible{outline:2px solid var(--acc);outline-offset:1px}
     savePref() { try { localStorage.setItem(this.prefKey, JSON.stringify(this.pref)); } catch (e) {} }
     isDirty() { return !!this.data && JSON.stringify(this.data) !== this.base; }
 
-    fits(laneId, s, e, exclude) {
-      return !this.data.bars.some(b => b.lane === laneId && b.id !== exclude && !(dnum(b.e) < s || dnum(b.s) > e));
-    }
-    freeRange(laneId, day, exclude) {
-      let lo = -Infinity, hi = Infinity;
-      for (const b of this.data.bars) {
-        if (b.lane !== laneId || b.id === exclude) continue;
-        const s = dnum(b.s), e = dnum(b.e);
-        if (e < day) lo = Math.max(lo, e + 1);
-        if (s > day) hi = Math.min(hi, s - 1);
-      }
-      return [lo, hi];
-    }
 
     /* 表示順：order の順に、グループなしの列と、グループ（見出し＋中の列）を並べる */
     order() {
@@ -714,6 +736,10 @@ button:focus-visible{outline:2px solid var(--acc);outline-offset:1px}
         const lw = Math.min(textW(label), MARK_MAXW);
         arr.push({ m, x: t * cell + 2, w: 17 + (label ? lw + 6 : 0), label });
       }
+      // 同じ列で期間が重なるバーは段を分けて並べる（開始日順に、空いている一番上の段へ）
+      const barsBy = new Map(d.lanes.map(l => [l.id, []]));
+      d.bars.forEach((b, i) => { const a = barsBy.get(b.lane); if (a) a.push({ b, i, s: dnum(b.s), e: dnum(b.e) }); });
+      const trackOf = new Map();
       const rows = [], laneRow = new Map();
       let y = 0;
       for (const o of this.order()) {
@@ -731,12 +757,19 @@ button:focus-visible{outline:2px solid var(--acc);outline-offset:1px}
           ends[r] = it.x + it.w; it.row = r;
         }
         const markH = Math.max(1, ends.length) * ROW + 4;
-        const h = markH + BAR_H + BAR_PAD * 2;
-        const row = { kind: 'lane', id: o.l.id, name: o.l.name, group: o.g ? o.g.id : null, top: y, markH, h, items };
+        const bs = barsBy.get(o.l.id).sort((a, b) => a.s - b.s || a.e - b.e || a.i - b.i), tracks = [];
+        for (const x of bs) {
+          let k = tracks.findIndex(end => x.s > end);
+          if (k < 0) { k = tracks.length; tracks.push(0); }
+          tracks[k] = x.e; trackOf.set(x.b.id, k);
+        }
+        const nT = Math.max(1, tracks.length);
+        const h = markH + nT * BAR_H + (nT - 1) * BAR_GAP + BAR_PAD * 2;
+        const row = { kind: 'lane', id: o.l.id, name: o.l.name, group: o.g ? o.g.id : null, top: y, markH, h, items, tracks: nT };
         rows.push(row); laneRow.set(row.id, row);
         y += h;
       }
-      this.L = { rows, laneRow, total: y, cell, S, N };
+      this.L = { rows, laneRow, trackOf, total: y, cell, S, N };
     }
 
     /* ---- 履歴（元に戻す） ---- */
@@ -879,6 +912,7 @@ button:focus-visible{outline:2px solid var(--acc);outline-offset:1px}
       this.bg.innerHTML = bg;
 
       this.renderItems();
+      this.renderLegend();
       this.syncScroll();
 
       const q = s => this.root.querySelector(s);
@@ -939,7 +973,7 @@ button:focus-visible{outline:2px solid var(--acc);outline-offset:1px}
         const l = L.laneRow.get(b.lane); if (!l) continue;
         const sp = span(b); if (!sp) continue;
         const days = dnum(b.e) - dnum(b.s) + 1;
-        h += `<div class="b${b.id === dragId ? ' dr' : ''}" data-id="${esc(b.id)}" style="left:${sp[0] * cell}px;top:${l.top + l.markH + BAR_PAD}px;width:${(sp[1] - sp[0] + 1) * cell}px;height:${BAR_H}px;--c:${b.color}" title="${esc(b.text)}&#10;${b.s} 〜 ${b.e}（${days}日）"><span>${esc(b.text)}</span><em class="hs"></em><em class="he"></em></div>`;
+        h += `<div class="b${b.id === dragId ? ' dr' : ''}" data-id="${esc(b.id)}" style="left:${sp[0] * cell + 1}px;top:${l.top + l.markH + BAR_PAD + (L.trackOf.get(b.id) || 0) * (BAR_H + BAR_GAP)}px;width:${(sp[1] - sp[0] + 1) * cell - 2}px;height:${BAR_H}px;--c:${b.color}" title="${esc(b.text)}&#10;${b.s} 〜 ${b.e}（${days}日）"><span>${esc(b.text)}</span><em class="hs"></em><em class="he"></em></div>`;
       }
       for (const l of L.rows) {
         if (l.kind !== 'lane') continue;
@@ -1018,12 +1052,10 @@ button:focus-visible{outline:2px solid var(--acc);outline-offset:1px}
         if (row.kind === 'group') { this.toggleGroup(row.id); return; }
         const day = S + p.t;
         if (p.inMark) { e.preventDefault(); this.openMark(null, at, row.id, day); return; }
-        if (!this.fits(row.id, day, day, null)) return;
-        const [lo, hi] = this.freeRange(row.id, day, null);
-        const b = { id: uid(), lane: row.id, s: diso(day), e: diso(day), text: '', color: this.lastColor || COLORS[0] };
+        const b = { id: uid(), lane: row.id, s: diso(day), e: diso(day), text: '', color: this.lastColor || d.palette[0].color };
         this.snapshot();
         d.bars.push(b);
-        dr = { kind: 'new', id: b.id, item: b, d0: day, lo, hi };
+        dr = { kind: 'new', id: b.id, item: b, d0: day };
       }
       e.preventDefault();
       dr.x0 = e.clientX; dr.y0 = e.clientY; dr.moved = false;
@@ -1048,20 +1080,17 @@ button:focus-visible{outline:2px solid var(--acc);outline-offset:1px}
       const d = this.data, p = this.hit(e), S = dnum(d.start);
       const laneId = p.row && p.row.kind === 'lane' ? p.row.id : null; // グループ見出しの上では列を変えない
       if (dr.kind === 'new') {
-        const c = clamp(S + p.t, dr.lo, dr.hi);
+        const c = clamp(S + p.t, S, S + d.days - 1);
         dr.item.s = diso(Math.min(dr.d0, c)); dr.item.e = diso(Math.max(dr.d0, c));
       } else if (dr.kind === 'bar') {
         const b = dr.item, dt = p.t - dr.t0;
         if (dr.mode === 'mv') {
-          const ns = dr.s0 + dt, ne = dr.e0 + dt;
-          if (laneId && this.fits(laneId, ns, ne, b.id)) { b.lane = laneId; b.s = diso(ns); b.e = diso(ne); }
-          else if (this.fits(b.lane, ns, ne, b.id)) { b.s = diso(ns); b.e = diso(ne); }
+          if (laneId) b.lane = laneId;
+          b.s = diso(dr.s0 + dt); b.e = diso(dr.e0 + dt);
         } else if (dr.mode === 'rs') {
-          const [lo] = this.freeRange(b.lane, dr.e0, b.id);
-          b.s = diso(clamp(dr.s0 + dt, lo, dr.e0));
+          b.s = diso(Math.min(dr.s0 + dt, dr.e0));
         } else {
-          const [, hi] = this.freeRange(b.lane, dr.s0, b.id);
-          b.e = diso(clamp(dr.e0 + dt, dr.s0, hi));
+          b.e = diso(Math.max(dr.e0 + dt, dr.s0));
         }
       } else {
         if (laneId) dr.item.lane = laneId;
@@ -1121,7 +1150,7 @@ button:focus-visible{outline:2px solid var(--acc);outline-offset:1px}
       const html = `<div class="ph">バー</div>
         <textarea data-f="text" data-focus rows="3" placeholder="内容">${esc(b.text)}</textarea>
         <div class="row"><input type="date" data-f="s" value="${b.s}"><span>〜</span><input type="date" data-f="e" value="${b.e}"></div>
-        ${swatches(b.color)}
+        ${swatchesHTML(this.data.palette, b.color)}
         <div class="err"></div>
         <div class="row"><button type="button" data-act="del" class="danger">削除</button><span class="sp"></span><button type="button" data-act="ok" class="pri">OK</button></div>`;
       this.openPop(html, at, strict => {
@@ -1129,9 +1158,9 @@ button:focus-visible{outline:2px solid var(--acc);outline-offset:1px}
         const text = this.pv('text'), color = this.pOn('.sw [data-c]').c || cur.color;
         let s = this.pv('s'), e = this.pv('e');
         const dateChanged = s !== cur.s || e !== cur.e;
-        const ok = ISO.test(s) && ISO.test(e) && s <= e && this.fits(cur.lane, dnum(s), dnum(e), cur.id);
+        const ok = ISO.test(s) && ISO.test(e) && s <= e;
         if (dateChanged && !ok) {
-          if (strict) { this.popErr(!(ISO.test(s) && ISO.test(e)) || s > e ? '日付が正しくありません' : '同じ列の他のバーと重なります'); return false; }
+          if (strict) { this.popErr('日付が正しくありません'); return false; }
           s = cur.s; e = cur.e;
         }
         if (text === cur.text && color === cur.color && s === cur.s && e === cur.e) return true;
@@ -1158,7 +1187,7 @@ button:focus-visible{outline:2px solid var(--acc);outline-offset:1px}
         <div class="seg"><button type="button" data-t="pin" class="${type === 'pin' ? 'on' : ''}">📍 ピン</button><button type="button" data-t="memo" class="${type === 'memo' ? 'on' : ''}">📝 メモ</button></div>
         <textarea data-f="text" data-focus rows="3" placeholder="${type === 'pin' ? 'ラベル' : 'メモ'}">${isNew ? '' : esc(m.text)}</textarea>
         <div class="row"><input type="date" data-f="d" value="${date}"></div>
-        ${swatches(color)}
+        ${swatchesHTML(this.data.palette, color)}
         <div class="err"></div>
         <div class="row">${isNew ? '' : '<button type="button" data-act="del" class="danger">削除</button>'}<span class="sp"></span><button type="button" data-act="ok" class="pri">${isNew ? '追加' : 'OK'}</button></div>`;
       this.openPop(html, at, strict => {
@@ -1288,10 +1317,77 @@ button:focus-visible{outline:2px solid var(--acc);outline-offset:1px}
       });
     }
 
+    /* ---- カラーマップ ---- */
+    nextColor() {
+      const used = new Set(this.data.palette.map(p => p.color));
+      return EXTRA_COLORS.find(c => !used.has(c)) || '#888888';
+    }
+    // 色の追加・削除・名前付け。色を変えると、その色のバーやピン・メモもまとめて変わる
+    openPalette(btn) {
+      if (!this.editable) return;
+      const count = c => this.data.bars.filter(b => b.color === c).length;
+      const rowHTML = p => `<div class="pr" data-orig="${p.color || ''}">` +
+        `<input type="color" data-pc value="${p.color || this.nextColor()}" aria-label="色">` +
+        `<input data-pl value="${esc(p.label || '')}" placeholder="名前（凡例に表示）" maxlength="40" aria-label="色の名前">` +
+        `<span class="cnt" title="この色のバーの数">${p.color ? count(p.color) : 0}</span>` +
+        `<button type="button" data-act="rmcolor" title="この色をカラーマップから外す（バーの色はそのまま）" aria-label="削除">×</button></div>`;
+      const html = `<div class="ph">カラーマップ</div>
+        <div class="pl">${this.data.palette.map(rowHTML).join('')}</div>
+        <div class="row"><button type="button" data-act="addcolor">＋色を追加</button></div>
+        <div class="note">名前を付けた色はガントの上に凡例として出ます。色を変えると、その色のバーもまとめて変わります。</div>
+        <div class="err"></div>
+        <div class="row"><span class="sp"></span><button type="button" data-act="cancel">キャンセル</button><button type="button" data-act="ok" class="pri">OK</button></div>`;
+      const r = (btn || this.app).getBoundingClientRect();
+      this.openPop(html, { x: r.left, y: r.bottom - 4 }, strict => {
+        const rows = [...this.pop.querySelectorAll('.pr')];
+        const next = [], remap = new Map(), seen = new Set();
+        for (const el of rows) {
+          const col = safeColor(el.querySelector('[data-pc]').value, null); if (!col) continue;
+          const label = el.querySelector('[data-pl]').value.trim().slice(0, 40), orig = el.dataset.orig;
+          if (orig && orig !== col) remap.set(orig, col);
+          if (seen.has(col)) continue; // 同じ色が2つあれば1つにまとめる
+          seen.add(col); next.push({ color: col, label });
+        }
+        if (!next.length) { if (strict) { this.popErr('色を1つ以上残してください'); return false; } return true; }
+        if (JSON.stringify(next) === JSON.stringify(this.data.palette) && !remap.size) return true;
+        this.snapshot();
+        this.data.palette = next.slice(0, PALETTE_MAX);
+        if (remap.size) {
+          this.data.bars.forEach(b => { if (remap.has(b.color)) b.color = remap.get(b.color); });
+          this.data.marks.forEach(m => { if (remap.has(m.color)) m.color = remap.get(m.color); });
+          if (remap.has(this.lastColor)) this.lastColor = remap.get(this.lastColor);
+        }
+        this.changed();
+        return true;
+      }, {
+        cancel: () => this.closePop(false),
+        addcolor: () => {
+          const list = this.pop.querySelector('.pl');
+          if (list.children.length >= PALETTE_MAX) { this.popErr(`カラーマップは${PALETTE_MAX}色までです`); return; }
+          const used = new Set([...list.querySelectorAll('[data-pc]')].map(x => x.value.toLowerCase()));
+          const col = EXTRA_COLORS.find(c => !used.has(c)) || '#888888';
+          list.insertAdjacentHTML('beforeend', rowHTML({ color: '', label: '' }).replace(/value="#[0-9a-f]{6}" aria-label="色"/, `value="${col}" aria-label="色"`));
+          const last = list.lastElementChild;
+          last.scrollIntoView({ block: 'nearest' });
+          last.querySelector('[data-pl]').focus();
+        },
+        rmcolor: b => {
+          const row = b.closest('.pr');
+          if (this.pop.querySelectorAll('.pr').length <= 1) { this.popErr('色を1つ以上残してください'); return; }
+          row.remove();
+        }
+      });
+    }
+    renderLegend() {
+      const lg = this.root.querySelector('.lg'), items = this.data.palette.filter(p => p.label);
+      lg.hidden = !items.length;
+      lg.innerHTML = items.map(p => `<span><i style="--c:${p.color}"></i>${esc(p.label)}</span>`).join('');
+    }
+
     /* ---- ツールバー ---- */
     action(a, btn) {
       const d = this.data; if (!d) return;
-      const edit = ['addlane', 'addgroup', 'undo', 'redo', 'save', 'discard', 'endedit'];
+      const edit = ['addlane', 'addgroup', 'palette', 'undo', 'redo', 'save', 'discard', 'endedit'];
       if (edit.includes(a) && !this.editable) return;
       if (a === 'today') {
         if (!this.scrollToToday() && this.editable) { this.snapshot(); d.start = diso(todayNum() - 7); this.changed(); this.scrollToToday(); }
@@ -1301,6 +1397,7 @@ button:focus-visible{outline:2px solid var(--acc);outline-offset:1px}
         this.pref.cell = ZOOM[i]; this.savePref(); this.render();
         this.body.scrollLeft = sl * ratio;
       } else if (a === 'collapseall') this.toggleAll();
+      else if (a === 'palette') this.openPalette(btn);
       else if (a === 'startedit') this.startEdit(false);
       else if (a === 'endedit') this.endEdit();
       else if (a === 'addlane') {
@@ -1369,19 +1466,36 @@ button:focus-visible{outline:2px solid var(--acc);outline-offset:1px}
       this.pop.addEventListener('click', e => {
         const c = e.target.closest('[data-c]');
         if (c) { this.pop.querySelectorAll('[data-c]').forEach(x => x.classList.toggle('on', x === c)); return; }
+        if (e.target.closest('[data-addc]')) {
+          const pk = this.pop.querySelector('[data-cpick]');
+          if (pk) { pk.value = this.nextColor(); pk.click(); }
+          return;
+        }
         const t = e.target.closest('[data-t]');
         if (t) {
           this.pop.querySelectorAll('[data-t]').forEach(x => x.classList.toggle('on', x === t));
           const isPin = t.dataset.t === 'pin';
           const ta = this.pop.querySelector('[data-f=text]'); if (ta) ta.placeholder = isPin ? 'ラベル' : 'メモ';
           // 既定色のままなら種類に合わせて色も切り替える
-          const on = this.pop.querySelector('[data-c].on'), def = isPin ? COLORS[3] : COLORS[2], other = isPin ? COLORS[2] : COLORS[3];
+          const on = this.pop.querySelector('[data-c].on'), def = isPin ? COLORS[3] : COLORS[2], other = isPin ? COLORS[2] : COLORS[3]; // 既定のピン色・メモ色
           if (on && on.dataset.c === other) this.pop.querySelectorAll('[data-c]').forEach(x => x.classList.toggle('on', x.dataset.c === def));
           return;
         }
         const a = e.target.closest('[data-act]'); if (!a) return;
         if (a.dataset.act === 'ok') this.closePop(true, true);
-        else if (this.popActs && this.popActs[a.dataset.act]) this.popActs[a.dataset.act]();
+        else if (this.popActs && this.popActs[a.dataset.act]) this.popActs[a.dataset.act](a);
+      });
+      // 色見本の「＋」で選んだ色をカラーマップに足して、その色を選んだ状態にする
+      this.pop.addEventListener('change', e => {
+        const pk = e.target.closest && e.target.closest('[data-cpick]');
+        if (!pk || !this.editable) return;
+        const col = safeColor(pk.value, null); if (!col) return;
+        if (!this.data.palette.some(p => p.color === col)) {
+          if (this.data.palette.length >= PALETTE_MAX) { this.setSt(`カラーマップは${PALETTE_MAX}色までです`, 'warn'); return; }
+          this.snapshot(); this.data.palette.push({ color: col, label: '' }); this.changed();
+        }
+        const sw = this.pop.querySelector('.sw');
+        if (sw) sw.outerHTML = swatchesHTML(this.data.palette, col);
       });
       this.pop.addEventListener('keydown', e => {
         e.stopPropagation();
