@@ -3,8 +3,9 @@
  *
  * 使い方: <div data-cf-gantt="main"></div> を置いてこのファイルを読み込む
  *   data-cf-gantt        : 保存キー名（同じページに複数置く場合は別名にする）
- *   data-editors         : 編集できるユーザー名（カンマ区切り）。省略時はページを編集できる全員
+ *   data-editors         : 管理者のユーザー名（カンマ区切り）。管理者は編集でき、画面上で編集者を追加・削除できる
  *   data-editor-groups   : 編集できるグループ名（カンマ区切り）
+ *                          両方省略するとページを編集できる全員が編集者になる（編集者の管理画面は出ない）
  *   data-notify          : "true" で保存時にウォッチャーへ通知（既定は通知しないマイナー編集）
  *   data-edit-check      : "none" でページ編集ボタンの有無による判定を省略
  *   data-height          : 最大の高さ(px) 既定 560
@@ -14,6 +15,7 @@
  * 同時編集: 「編集する」を押した人は <キー>-presence のプロパティに定期的に在席を書き込み、
  *       開いている全員がそれを読んで「◯◯さんが編集中」を表示する。他の人が保存した内容は
  *       未保存の変更がなければ自動で反映し、あれば保存前に知らせる。
+ * 編集者: 管理者が画面上で追加した編集者は <キー>-editors のプロパティに保存する。
  */
 (function () {
   'use strict';
@@ -99,6 +101,17 @@
     return out;
   }
 
+  // 画面上で追加した編集者の一覧
+  function normalizeAcl(v) {
+    const out = [], seen = new Set();
+    ((v && Array.isArray(v.users)) ? v.users : []).forEach(u => {
+      const name = String((u && u.username) || '').trim(); if (!name) return;
+      const k = name.toLowerCase(); if (seen.has(k)) return;
+      seen.add(k); out.push({ username: name, name: String(u.name || name) });
+    });
+    return { users: out, saved: v && v.saved };
+  }
+
   function makeStore(key) {
     const c = confluenceCtx();
     const pkey = key + '-presence';
@@ -127,13 +140,25 @@
         async record() { return null; }, // ページ履歴はConfluence上でのみ記録
         async loadPresence() { return read(pk) || { users: {} }; },
         async updatePresence(fn) { const next = fn(read(pk) || { users: {} }); localStorage.setItem(pk, JSON.stringify(next)); return next; },
-        leaveFast(fn) { try { localStorage.setItem(pk, JSON.stringify(fn(read(pk) || { users: {} }))); } catch (e) {} }
+        leaveFast(fn) { try { localStorage.setItem(pk, JSON.stringify(fn(read(pk) || { users: {} }))); } catch (e) {} },
+        async loadAcl() { return normalizeAcl(read(lk + ':editors')); },
+        async updateAcl(fn) { const next = normalizeAcl(fn(normalizeAcl(read(lk + ':editors')))); localStorage.setItem(lk + ':editors', JSON.stringify(next)); return next; },
+        // デモ用：window.CfGanttDemoUsers = [{ username, name }] をユーザー一覧として検索する
+        async searchUsers(q) {
+          const dir = Array.isArray(window.CfGanttDemoUsers) ? window.CfGanttDemoUsers : [], ql = q.toLowerCase();
+          return dir.filter(u => String(u.username).toLowerCase().includes(ql) || String(u.name).toLowerCase().includes(ql)).slice(0, 10);
+        },
+        async userInfo(username) {
+          const dir = Array.isArray(window.CfGanttDemoUsers) ? window.CfGanttDemoUsers : [];
+          return dir.find(u => String(u.username).toLowerCase() === String(username).toLowerCase()) || null;
+        }
       };
     }
     const base = `${c.ctx}/rest/api/content/${c.pageId}/property`;
     const one = `${base}/${encodeURIComponent(key)}`;
     const pone = `${base}/${encodeURIComponent(pkey)}`;
-    let version = null, pver = null, plast = null;
+    const akey = key + '-editors', aone = `${base}/${encodeURIComponent(akey)}`;
+    let version = null, pver = null, plast = null, aver = null;
     return {
       kind: 'confluence', ctx: c,
       known: () => version,
@@ -202,6 +227,48 @@
           fetch(pone, { method: 'PUT', keepalive: true, credentials: 'same-origin', headers: H,
             body: JSON.stringify({ key: pkey, value: fn(clone(plast)), version: { number: pver + 1 } }) });
         } catch (e) {}
+      },
+      // 画面上で追加した編集者の一覧
+      async loadAcl() {
+        const r = await req(aone);
+        if (r.status === 404) { aver = null; return normalizeAcl(null); }
+        if (!r.ok) throw await httpErr(r);
+        const j = await r.json(); aver = j.version.number; return normalizeAcl(j.value);
+      },
+      async updateAcl(fn) {
+        for (let i = 0; i < 3; i++) {
+          const next = normalizeAcl(fn(clone(await this.loadAcl())));
+          const r = aver == null
+            ? await req(base, { method: 'POST', body: JSON.stringify({ key: akey, value: next }) })
+            : await req(aone, { method: 'PUT', body: JSON.stringify({ key: akey, value: next, version: { number: aver + 1 } }) });
+          if (r.ok) { const j = await r.json(); aver = j.version.number; return next; }
+          if (r.status !== 409 && r.status !== 400) throw await httpErr(r); // 他の管理者と同時に書いたら取り直す
+        }
+        throw new Error('編集者の一覧を更新できませんでした');
+      },
+      // Confluence のユーザー検索（Confluence 自身のユーザー選択と同じ検索 → CQL → ユーザー名の完全一致）
+      async searchUsers(q) {
+        const out = new Map();
+        const add = (u, n) => { u = String(u || ''); if (u && !out.has(u.toLowerCase())) out.set(u.toLowerCase(), { username: u, name: String(n || u) }); };
+        try {
+          const r = await req(`${c.ctx}/rest/prototype/1/search/user.json?query=${encodeURIComponent(q)}&max-results=10`);
+          if (r.ok) { const j = await r.json(); (j.result || []).forEach(x => add(x.username, x.title || x.displayName)); }
+        } catch (e) {}
+        if (!out.size) {
+          try {
+            const cql = `type=user and user.fullname~"${q.replace(/["\\]/g, '')}"`;
+            const r = await req(`${c.ctx}/rest/api/search?cql=${encodeURIComponent(cql)}&limit=10`);
+            if (r.ok) { const j = await r.json(); (j.results || []).forEach(x => x.user && add(x.user.username, x.user.displayName)); }
+          } catch (e) {}
+        }
+        try { const u = await this.userInfo(q); if (u) add(u.username, u.name); } catch (e) {}
+        return [...out.values()].slice(0, 10);
+      },
+      async userInfo(username) {
+        const r = await req(`${c.ctx}/rest/api/user?username=${encodeURIComponent(username)}`);
+        if (!r.ok) return null;
+        const j = await r.json();
+        return j && j.username ? { username: j.username, name: j.displayName || j.username } : null;
       }
     };
   }
@@ -310,6 +377,19 @@ button:focus-visible{outline:2px solid var(--acc);outline-offset:1px}
 .ro .ed{display:none!important}
 .cn .vo{display:none!important}
 .app:not(.cn) .se,.rw .se{display:none!important}
+.app:not(.adm) .adm{display:none!important}
+.ul{display:flex;flex-direction:column;max-height:200px;overflow:auto}
+.ur{display:flex;align-items:center;gap:6px;min-height:30px;padding:2px 2px;border-bottom:1px solid var(--ln)}
+.ur:last-child{border-bottom:0}
+.un{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px}
+.un small,.ui small{margin-left:6px;color:var(--sub);font-size:11px;font-weight:400}
+.tag{flex:none;font-size:10px;font-weight:600;color:var(--sub);background:#eef0f4;border-radius:8px;padding:0 7px;line-height:17px}
+.ur button{flex:none;width:26px;padding:0}
+.sr{display:flex;flex-direction:column;gap:1px;max-height:180px;overflow:auto}
+.sr:empty{display:none}
+.ui{display:flex;align-items:center;justify-content:flex-start;text-align:left;width:100%;height:auto;min-height:30px;border-color:transparent;overflow:hidden}
+.ui b{font-weight:600;font-size:12px;white-space:nowrap}
+.ui:hover,.ui:focus-visible{background:#eaf0fd;border-color:transparent}
 .pres{display:inline-flex;gap:4px;flex-wrap:wrap}
 .pres:empty{display:none}
 .pc{display:inline-flex;align-items:center;gap:5px;height:22px;padding:0 9px;border-radius:11px;background:#fff1d6;color:#8a5300;font-size:11px;font-weight:600;white-space:nowrap}
@@ -427,6 +507,7 @@ button:focus-visible{outline:2px solid var(--acc);outline-offset:1px}
     <span class="grp">
       <span class="pres"></span>
       <span class="chip vo">権限を確認中…</span>
+      <button data-a="editors" class="adm" title="このガントを編集できる人を管理">編集者</button>
       <button data-a="startedit" class="se pri">編集する</button>
       <button data-a="discard" class="ed" title="最後に保存した内容に戻す（元に戻すで取り消せます）">変更を破棄</button>
       <button data-a="save" class="ed pri" title="保存してページ履歴に記録 (Ctrl+S)">保存</button>
@@ -477,7 +558,8 @@ button:focus-visible{outline:2px solid var(--acc);outline-offset:1px}
         name: this.store.kind === 'local' ? (host.getAttribute('data-demo-user') || 'あなた') : (currentUserName() || user)
       };
       this.undo = []; this.redo = [];
-      this.canEdit = false; this.editing = false; this.saving = false; this.base = '';
+      this.canEdit = false; this.isAdmin = false; this.editing = false; this.saving = false; this.base = '';
+      this.acl = { users: [] }; this.perm = null; this.nameCache = {}; this.searchSeq = 0;
       this.presence = {}; this.seen = {};
       this.lastActive = Date.now();
       this.prefKey = 'cfgantt-pref:' + this.key;
@@ -497,41 +579,62 @@ button:focus-visible{outline:2px solid var(--acc);outline-offset:1px}
       this.chip = $('.chip'); this.presEl = $('.pres');
       this.bind();
       this.load(true).then(() => this.startPolling());
-      this.resolveEditable().then(r => this.setPermission(r.ok, r.why), () => this.setPermission(false, '権限を確認できませんでした'));
+      this.resolveEditable().then(r => this.setPermission(r.ok, r.why, r.admin), () => this.setPermission(false, '権限を確認できませんでした'));
     }
 
     get editable() { return this.canEdit && this.editing; }
 
     /* ---- 権限 ---- */
+    // 編集できるのは、ページの編集権限があり、かつ「管理者（data-editors）・指定グループの人・画面上で追加された編集者」のいずれか。
+    // 管理者と指定グループがどちらもなければ、ページを編集できる全員が編集者。
+    admins() { return list(this.host.getAttribute('data-editors')); }
     async resolveEditable() {
       const h = this.host;
+      this.perm = null;
       if (h.hasAttribute('data-readonly')) return { ok: false, why: '閲覧専用に設定されています' };
-      if (this.store.kind === 'local') return { ok: true };
+      if (this.store.kind === 'local') { try { this.acl = await this.store.loadAcl(); } catch (e) {} return { ok: true, admin: true }; }
       const user = currentUser();
       if (!user) return { ok: false, why: 'ログインしていません' };
       if ((h.getAttribute('data-edit-check') || '') !== 'none' && !document.getElementById('editPageLink'))
         return { ok: false, why: 'このページの編集権限がありません' };
-      const editors = list(h.getAttribute('data-editors')), groups = list(h.getAttribute('data-editor-groups'));
-      if (!editors.length && !groups.length) return { ok: true };
-      if (editors.includes(user.toLowerCase())) return { ok: true };
-      if (groups.length) {
-        const mine = await userGroups(this.store.ctx.ctx, user);
-        if (groups.some(g => mine.includes(g))) return { ok: true };
-      }
-      return { ok: false, why: 'このガントの編集者に登録されていません' };
+      const admins = this.admins(), groups = list(h.getAttribute('data-editor-groups'));
+      if (!admins.length && !groups.length) return { ok: true };
+      let groupOk = false;
+      if (groups.length) { try { const mine = await userGroups(this.store.ctx.ctx, user); groupOk = groups.some(g => mine.includes(g)); } catch (e) {} }
+      this.perm = { user: user.toLowerCase(), admin: admins.includes(user.toLowerCase()), groupOk, admins };
+      try { this.acl = await this.store.loadAcl(); } catch (e) {}
+      return this.permResult();
     }
-    setPermission(ok, why) {
+    permResult() {
+      const p = this.perm;
+      const inAcl = this.acl.users.some(u => u.username.toLowerCase() === p.user);
+      const ok = p.admin || p.groupOk || inAcl;
+      return { ok, admin: p.admin, why: ok ? '' : `このガントの編集者に登録されていません。管理者（${p.admins.join('、')}）に追加を頼んでください` };
+    }
+    setPermission(ok, why, admin) {
       this.canEdit = !!ok;
+      this.isAdmin = !!ok && !!admin;
       if (!ok) this.stopEditing();
       this.why = why || '';
       this.chip.textContent = '閲覧のみ';
       this.applyMode();
+    }
+    // 開いている間に編集者に追加・削除されたら反映する（編集中は切り替えない）
+    async refreshAcl() {
+      if (!this.perm || this.editing) return;
+      try { this.acl = await this.store.loadAcl(); } catch (e) { return; }
+      const r = this.permResult();
+      if (r.ok !== this.canEdit || r.admin !== this.isAdmin) {
+        this.setPermission(r.ok, r.why, r.admin);
+        if (r.ok) this.setSt('編集者に追加されました。「編集する」で編集できます', 'ok');
+      }
     }
     applyMode() {
       const ed = this.editable;
       this.app.classList.toggle('rw', ed);
       this.app.classList.toggle('ro', !ed);
       this.app.classList.toggle('cn', this.canEdit);
+      this.app.classList.toggle('adm', !!this.isAdmin);
       this.chip.title = this.why || '';
       this.closePop(false);
       if (this.data) this.render();
@@ -646,6 +749,7 @@ button:focus-visible{outline:2px solid var(--acc);outline-offset:1px}
       this.polling = true;
       try {
         try { this.ingestPresence(await this.store.loadPresence()); } catch (e) {}
+        await this.refreshAcl();
         if (this.saving || this.starting) return;
         const p = await this.store.peek();
         if (!p.value || p.version === this.store.known()) return;
@@ -842,7 +946,7 @@ button:focus-visible{outline:2px solid var(--acc);outline-offset:1px}
         if (err.status === 409 || (err.status === 400 && /version/i.test(err.detail || ''))) {
           this.showConflict(); this.setSt('保存できませんでした（他の人が先に保存）', 'ng');
         } else if (err.status === 401 || err.status === 403) {
-          this.setPermission(false, 'このページの編集権限がありません');
+          this.setPermission(false, 'このページの編集権限がありません', false);
           this.setSt('保存する権限がありません', 'ng');
         } else this.setSt('保存に失敗しました (' + err.message + ')', 'ng');
         this.updateButtons();
@@ -1317,6 +1421,79 @@ button:focus-visible{outline:2px solid var(--acc);outline-offset:1px}
       });
     }
 
+    /* ---- 編集者の管理（管理者のみ） ---- */
+    async openEditors(btn) {
+      if (!this.isAdmin) return;
+      const r = (btn || this.app).getBoundingClientRect();
+      const html = `<div class="ph">編集者</div>
+        <div class="ul" data-ul></div>
+        <label class="fl">編集者を追加<input data-f="q" data-focus placeholder="名前かユーザー名で検索" autocomplete="off" spellcheck="false"></label>
+        <div class="sr" data-sr></div>
+        <div class="note">追加した人はこのガントを編集できます（ページ自体の編集権限も必要です）。変更はすぐに反映されます。</div>
+        <div class="err"></div>
+        <div class="row"><span class="sp"></span><button type="button" data-act="cancel">閉じる</button></div>`;
+      this.openPop(html, { x: r.right - 298, y: r.bottom - 4 }, null, {
+        cancel: () => this.closePop(false),
+        addeditor: b => this.changeEditor('add', { username: b.dataset.u, name: b.dataset.n }),
+        rmeditor: b => this.changeEditor('remove', { username: b.dataset.u, name: b.dataset.n })
+      });
+      this.renderEditorList();
+      try { this.acl = await this.store.loadAcl(); this.renderEditorList(); } catch (e) {}
+      // 管理者の表示名を引く
+      for (const a of this.admins()) {
+        if (this.nameCache[a]) continue;
+        try { const u = await this.store.userInfo(a); if (u) { this.nameCache[a] = u.name; this.renderEditorList(); } } catch (e) {}
+      }
+    }
+    renderEditorList() {
+      const ul = this.pop.querySelector('[data-ul]'); if (!ul) return;
+      const admins = this.admins(), groups = list(this.host.getAttribute('data-editor-groups'));
+      const rows = [];
+      admins.forEach(a => rows.push(`<div class="ur"><span class="un">${esc(this.nameCache[a] || a)}${this.nameCache[a] ? `<small>${esc(a)}</small>` : ''}</span><span class="tag">管理者</span></div>`));
+      groups.forEach(g => rows.push(`<div class="ur"><span class="un">${esc(g)}</span><span class="tag">グループ</span></div>`));
+      this.acl.users.filter(u => !admins.includes(u.username.toLowerCase())).forEach(u => rows.push(
+        `<div class="ur"><span class="un">${esc(u.name)}<small>${esc(u.username)}</small></span>` +
+        `<button type="button" data-act="rmeditor" data-u="${esc(u.username)}" data-n="${esc(u.name)}" title="編集者から外す" aria-label="${esc(u.name)}さんを編集者から外す">×</button></div>`));
+      if (!this.acl.users.length) rows.push('<div class="ur"><span class="un note">追加された編集者はまだいません</span></div>');
+      ul.innerHTML = rows.join('');
+    }
+    onUserSearch(q) {
+      const sr = this.pop.querySelector('[data-sr]'); if (!sr) return;
+      clearTimeout(this.searchTm);
+      const seq = ++this.searchSeq;
+      q = q.trim();
+      if (!q) { sr.innerHTML = ''; return; }
+      sr.innerHTML = '<div class="note">検索中…</div>';
+      this.searchTm = setTimeout(async () => {
+        let res;
+        try { res = await this.store.searchUsers(q); }
+        catch (e) { if (seq === this.searchSeq && sr.isConnected) sr.innerHTML = '<div class="note">検索できませんでした</div>'; return; }
+        if (seq !== this.searchSeq || !sr.isConnected) return;
+        const taken = new Set([...this.admins(), ...this.acl.users.map(u => u.username.toLowerCase())]);
+        const hits = res.filter(u => !taken.has(String(u.username).toLowerCase()));
+        sr.innerHTML = hits.length
+          ? hits.map(u => `<button type="button" class="ui" data-act="addeditor" data-u="${esc(u.username)}" data-n="${esc(u.name)}"><b>＋ ${esc(u.name)}</b><small>${esc(u.username)}</small></button>`).join('')
+          : `<div class="note">${res.length ? 'すでに編集者です' : '見つかりませんでした'}</div>`;
+      }, 300);
+    }
+    async changeEditor(op, u) {
+      if (!this.isAdmin || !u.username) return;
+      this.popErr('');
+      const by = { user: this.me.user, name: this.me.name, at: new Date().toISOString() };
+      try {
+        this.acl = await this.store.updateAcl(a => {
+          a.users = (a.users || []).filter(x => x.username.toLowerCase() !== u.username.toLowerCase());
+          if (op === 'add') a.users.push({ username: u.username, name: u.name || u.username });
+          a.saved = by;
+          return a;
+        });
+      } catch (e) { this.popErr('変更できませんでした (' + e.message + ')'); return; }
+      this.renderEditorList();
+      const q = this.pop.querySelector('[data-f=q]');
+      if (op === 'add' && q) { q.value = ''; this.onUserSearch(''); q.focus(); }
+      this.setSt(op === 'add' ? `${u.name || u.username}さんを編集者に追加しました` : `${u.name || u.username}さんを編集者から外しました`, 'ok');
+    }
+
     /* ---- カラーマップ ---- */
     nextColor() {
       const used = new Set(this.data.palette.map(p => p.color));
@@ -1398,6 +1575,7 @@ button:focus-visible{outline:2px solid var(--acc);outline-offset:1px}
         this.body.scrollLeft = sl * ratio;
       } else if (a === 'collapseall') this.toggleAll();
       else if (a === 'palette') this.openPalette(btn);
+      else if (a === 'editors') this.openEditors(btn);
       else if (a === 'startedit') this.startEdit(false);
       else if (a === 'endedit') this.endEdit();
       else if (a === 'addlane') {
@@ -1497,11 +1675,20 @@ button:focus-visible{outline:2px solid var(--acc);outline-offset:1px}
         const sw = this.pop.querySelector('.sw');
         if (sw) sw.outerHTML = swatchesHTML(this.data.palette, col);
       });
+      this.pop.addEventListener('input', e => {
+        if (e.target.matches && e.target.matches('[data-f=q]')) this.onUserSearch(e.target.value);
+      });
       this.pop.addEventListener('keydown', e => {
         e.stopPropagation();
         this.lastActive = Date.now();
         if (e.isComposing || e.keyCode === 229) return; // IME変換中は無視
         if ((e.ctrlKey || e.metaKey) && (e.key || '').toLowerCase() === 's') { e.preventDefault(); return; } // ブラウザの「ページを保存」を出さない
+        if (e.key === 'Enter' && e.target.matches && e.target.matches('[data-f=q]')) { // 検索欄の Enter は先頭の候補を追加
+          e.preventDefault();
+          const first = this.pop.querySelector('[data-sr] [data-act=addeditor]');
+          if (first) first.click();
+          return;
+        }
         if (e.key === 'Escape') { e.preventDefault(); this.closePop(false); this.app.focus({ preventScroll: true }); }
         else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey || (e.target.tagName === 'INPUT' && e.target.type !== 'checkbox'))) { e.preventDefault(); this.closePop(true, true); }
       });
